@@ -1,6 +1,6 @@
 name: Build & Push to Docker Hub
 
-# Dispara en CUALQUIER push a main (sin filtro de paths)
+# Dispara en CUALQUIER push a main 
 # o manualmente desde la pestaña Actions
 on:
   push:
