@@ -1,0 +1,364 @@
+{
+  "info": {
+    "name": "UTECRate — Colección Completa (MS1-MS5)",
+    "_postman_id": "utecrate-completo-2026",
+    "description": "Colección completa para validar todos los endpoints de UTECRate.\n\nANTES DE USAR:\n1. Correr 'Login Admin' — guarda el token automáticamente\n2. Todos los demás requests usan {{token}} automáticamente\n\nVariables:\n- alb_url: URL del Load Balancer\n- token: se llena automático al hacer login",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "alb", "value": "http://urate-alb-2115030186.us-east-1.elb.amazonaws.com" },
+    { "key": "ms1", "value": "{{alb}}:3001" },
+    { "key": "ms2", "value": "{{alb}}:3002" },
+    { "key": "ms3", "value": "{{alb}}:3003" },
+    { "key": "ms4", "value": "{{alb}}:3004" },
+    { "key": "ms5", "value": "{{alb}}:3005" },
+    { "key": "token", "value": "" },
+    { "key": "profesor_id", "value": "00000000-0000-0000-0000-000000000001" },
+    { "key": "estudiante_id", "value": "00000000-0000-0000-0000-000000000004" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "item": [
+
+    {
+      "name": "🔐 MS1 — Auth & Usuarios",
+      "item": [
+        {
+          "name": "Health MS1",
+          "request": {
+            "method": "GET",
+            "url": "{{ms1}}/health",
+            "auth": { "type": "noauth" }
+          }
+        },
+        {
+          "name": "✅ Login Admin (guarda token)",
+          "event": [{
+            "listen": "test",
+            "script": {
+              "exec": [
+                "const r = pm.response.json();",
+                "if (r.accessToken) {",
+                "  pm.collectionVariables.set('token', r.accessToken);",
+                "  console.log('✅ Token guardado automáticamente');",
+                "} else {",
+                "  console.log('❌ No se encontró accessToken');",
+                "}"
+              ]
+            }
+          }],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms1}}/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"correo\": \"admin@utec.edu.pe\",\n  \"password\": \"admin123\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Login Profesor Juan",
+          "event": [{
+            "listen": "test",
+            "script": {
+              "exec": [
+                "const r = pm.response.json();",
+                "if (r.accessToken) pm.collectionVariables.set('token', r.accessToken);"
+              ]
+            }
+          }],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms1}}/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"correo\": \"juan.perez@utec.edu.pe\",\n  \"password\": \"profesor123\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Login Estudiante",
+          "event": [{
+            "listen": "test",
+            "script": {
+              "exec": [
+                "const r = pm.response.json();",
+                "if (r.accessToken) pm.collectionVariables.set('token', r.accessToken);"
+              ]
+            }
+          }],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms1}}/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"correo\": \"maria.garcia@utec.edu.pe\",\n  \"password\": \"estudiante123\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Mi perfil (whoami)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms1}}/auth/me"
+          }
+        },
+        {
+          "name": "Listar usuarios (ADMIN)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms1}}/usuarios?limit=10&page=1"
+          }
+        },
+        {
+          "name": "Ver usuario por ID",
+          "request": {
+            "method": "GET",
+            "url": "{{ms1}}/usuarios/{{profesor_id}}"
+          }
+        },
+        {
+          "name": "Crear usuario PROFESOR",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms1}}/usuarios",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"nombre\": \"Carlos\",\n  \"apellido\": \"Lopez\",\n  \"correo\": \"carlos.lopez.test@utec.edu.pe\",\n  \"password\": \"test1234\",\n  \"rol\": \"PROFESOR\"\n}"
+            }
+          }
+        }
+      ]
+    },
+
+    {
+      "name": "🎓 MS2 — Carreras",
+      "item": [
+        {
+          "name": "Health MS2",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/health",
+            "auth": { "type": "noauth" }
+          }
+        },
+        {
+          "name": "Listar todas las carreras",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/carreras"
+          }
+        },
+        {
+          "name": "Ver carrera por ID",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/carreras/1"
+          }
+        },
+        {
+          "name": "Listar cursos paginados",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/cursos?pagina=1&limite=10"
+          }
+        },
+        {
+          "name": "Buscar cursos por nombre",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/cursos?q=calculo&pagina=1&limite=5"
+          }
+        },
+        {
+          "name": "Cursos de una carrera (ID=1)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/carreras/1/cursos"
+          }
+        },
+        {
+          "name": "Ver curso por ID",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/cursos/1"
+          }
+        },
+        {
+          "name": "Cursos del profesor Juan",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/profesores/{{profesor_id}}/cursos"
+          }
+        },
+        {
+          "name": "Profesores del curso 1",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/cursos/1/profesores"
+          }
+        },
+        {
+          "name": "Ver asignación profesor-curso ID=1",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/profesor-curso/1"
+          }
+        },
+        {
+          "name": "¿Existe asignación ID=1?",
+          "request": {
+            "method": "GET",
+            "url": "{{ms2}}/profesor-curso/1/existe"
+          }
+        },
+        {
+          "name": "Asignar profesor a curso",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms2}}/profesor-curso",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"profesorId\": \"{{profesor_id}}\",\n  \"cursoId\": 5,\n  \"semestre\": \"2026-1\"\n}"
+            }
+          }
+        }
+      ]
+    },
+
+    {
+      "name": "⭐ MS3 — Reviews",
+      "item": [
+        {
+          "name": "Health MS3",
+          "request": {
+            "method": "GET",
+            "url": "{{ms3}}/health",
+            "auth": { "type": "noauth" }
+          }
+        },
+        {
+          "name": "Resumen de profesor Juan",
+          "request": {
+            "method": "GET",
+            "url": "{{ms3}}/calificaciones/resumen/profesor/{{profesor_id}}"
+          }
+        },
+        {
+          "name": "Calificaciones por profesor-curso ID=1",
+          "request": {
+            "method": "GET",
+            "url": "{{ms3}}/calificaciones/profesor-curso/1"
+          }
+        },
+        {
+          "name": "Calificaciones por profesor-curso ID=2",
+          "request": {
+            "method": "GET",
+            "url": "{{ms3}}/calificaciones/profesor-curso/2"
+          }
+        },
+        {
+          "name": "Crear calificación (como estudiante)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{ms3}}/calificaciones",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"profesor_curso_id\": 3,\n  \"puntaje\": 4.5,\n  \"comentario\": \"Excelente profesor, explica muy bien\",\n  \"anonimo\": true,\n  \"semestre\": \"2026-1\"\n}"
+            }
+          }
+        }
+      ]
+    },
+
+    {
+      "name": "📚 MS4 — Content (Orquestador)",
+      "item": [
+        {
+          "name": "Health MS4",
+          "request": {
+            "method": "GET",
+            "url": "{{ms4}}/health",
+            "auth": { "type": "noauth" }
+          }
+        },
+        {
+          "name": "Top profesores",
+          "request": {
+            "method": "GET",
+            "url": "{{ms4}}/top-profesores?limit=5"
+          }
+        },
+        {
+          "name": "Perfil completo de profesor Juan",
+          "request": {
+            "method": "GET",
+            "url": "{{ms4}}/perfil-profesor/{{profesor_id}}"
+          }
+        },
+        {
+          "name": "Resumen del curso ID=1",
+          "request": {
+            "method": "GET",
+            "url": "{{ms4}}/resumen-curso/1"
+          }
+        }
+      ]
+    },
+
+    {
+      "name": "📊 MS5 — Analytics",
+      "item": [
+        {
+          "name": "Health MS5",
+          "request": {
+            "method": "GET",
+            "url": "{{ms5}}/health",
+            "auth": { "type": "noauth" }
+          }
+        },
+        {
+          "name": "Top profesores por promedio (Athena)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms5}}/analytics/top-profesores"
+          }
+        },
+        {
+          "name": "Distribución de usuarios por rol (Athena)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms5}}/analytics/usuarios-por-rol"
+          }
+        },
+        {
+          "name": "Calificaciones por semestre (Athena)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms5}}/analytics/calificaciones-por-semestre"
+          }
+        },
+        {
+          "name": "Cursos con más calificaciones (Athena)",
+          "request": {
+            "method": "GET",
+            "url": "{{ms5}}/analytics/cursos-top"
+          }
+        }
+      ]
+    }
+
+  ]
+}

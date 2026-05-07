@@ -1,0 +1,775 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  UTECRate — Stack completo para AWS Academy (CS2032)
+  Crea: VPC + Subredes + 5 Security Groups + 4 EC2 +
+        ALB + 5 Target Groups + 5 Listeners (puertos 3001-3005) +
+        S3 + Glue DB
+  
+  FIXES aplicados vs versión anterior:
+  - AMI como parámetro (Cloud9Ubuntu22 varía por sesión)
+  - MySQL nativo desactivado (systemctl stop mysql) antes de Docker
+  - MS1_JWKS_URL apuntando a IP real de MV1 (no localhost)
+  - Listeners por puerto (3001-3005) en lugar de path routing
+  - Sin NAT Gateway (Academy no lo permite bien)
+  - Sin IAM Roles propios (usa LabInstanceProfile)
+  - Puertos 3001-3005 en sg-alb
+
+# ================================================================
+# PARÁMETROS
+# ================================================================
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: urate
+
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >
+      AMI de Cloud9Ubuntu22.
+      Para obtenerla: EC2 → Launch Instance → buscar "Cloud9Ubuntu22" → copiar AMI ID
+      Ejemplo: ami-0xxxxxxxxxxxxxxxx
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Key Pair para SSH (crear en EC2 → Key Pairs)
+
+  DockerHubUsername:
+    Type: String
+    Default: ssilvar2005
+
+  JwtSecret:
+    Type: String
+    Default: utec_rate_secret_2025
+    NoEcho: true
+
+  JwtRefreshSecret:
+    Type: String
+    Default: utec_rate_refresh_2025
+    NoEcho: true
+
+  AwsAccessKeyId:
+    Type: String
+    NoEcho: true
+    Description: "AWS Access Key ID (Academy → AWS Details → Show)"
+
+  AwsSecretKey:
+    Type: String
+    NoEcho: true
+    Description: "AWS Secret Access Key (Academy → AWS Details → Show)"
+
+  AwsSessionToken:
+    Type: String
+    NoEcho: true
+    Description: "AWS Session Token (Academy → AWS Details → Show)"
+
+  S3BucketName:
+    Type: String
+    Default: utecrate-analytics-ssilvar
+    Description: Nombre único globalmente (agregar sufijo personal)
+
+  AthenaDatabase:
+    Type: String
+    Default: utecrate
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+
+# ================================================================
+# RECURSOS
+# ================================================================
+Resources:
+
+  # ── 1. VPC Y RED ─────────────────────────────────────────────
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-vpc"
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-a"
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-b"
+
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-c"
+
+  IGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref IGW
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-rt"
+
+  RouteInternet:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref IGW
+
+  AssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+
+  AssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  AssocC:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetC
+      RouteTableId: !Ref RouteTable
+
+  # ── 2. SECURITY GROUPS ───────────────────────────────────────
+
+  SGALB:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-alb"
+      GroupDescription: ALB — puertos 3001-3005 publicos
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3005
+          CidrIp: 0.0.0.0/0
+          Description: Microservicios accesibles publicamente
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP general
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-sg-alb"
+
+  SGMV1:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-mv1"
+      GroupDescription: MV1 — ms-users:3001 ms-academic:3002
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3002
+          SourceSecurityGroupId: !Ref SGALB
+          Description: MS1 y MS2 desde ALB
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3002
+          CidrIp: 10.0.0.0/16
+          Description: MS1 y MS2 desde VPC interna (MV2)
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-sg-mv1"
+
+  SGMV2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-mv2"
+      GroupDescription: MV2 — ms-reviews:3003 ms-content:3004 ms-analytics:3005
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3003
+          ToPort: 3005
+          SourceSecurityGroupId: !Ref SGALB
+          Description: MS3-MS5 desde ALB
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-sg-mv2"
+
+  SGDB:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-db"
+      GroupDescription: MV-DB — BDs accesibles desde VPC
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 10.0.0.0/16
+          Description: PostgreSQL desde VPC
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 10.0.0.0/16
+          Description: MySQL desde VPC
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          CidrIp: 10.0.0.0/16
+          Description: MongoDB desde VPC
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-sg-db"
+
+  SGIngesta:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-ingesta"
+      GroupDescription: MV Ingesta — solo SSH y salida
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-sg-ingesta"
+
+  # ── 3. INSTANCIAS EC2 ─────────────────────────────────────────
+  # Notas:
+  # - IamInstanceProfile = LabInstanceProfile (existe en Academy)
+  # - UserData: detiene servicios nativos (mysql) antes de Docker
+  # - Clona solo la carpeta necesaria con sparse-checkout
+
+  MVDB:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SGDB]
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          # Instalar Docker
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          # FIX: detener MySQL nativo (ocupa puerto 3306)
+          systemctl stop mysql 2>/dev/null || true
+          systemctl disable mysql 2>/dev/null || true
+
+          # Clonar solo lo necesario
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv-database ms-academic/mysql-init ops/seeds
+
+          # Preparar y levantar BDs
+          cp -r ms-academic/mysql-init ops/mv-database/
+          cd ops/mv-database
+          docker compose -f docker-compose.prod.yml up -d
+
+          # Esperar que MySQL esté listo y aplicar seeds
+          sleep 60
+          apt-get install -y mysql-client python3-pip
+
+          # Seed MySQL — fotos
+          mysql -h 127.0.0.1 -P 3306 -uutec_user -putec_pass_2025 \
+            academic_db < /home/ubuntu/URATE-fixed/ops/seeds/fotos-ms2.sql || true
+
+          # Seed MongoDB — calificaciones
+          pip3 install motor --break-system-packages
+          MONGO_URL=mongodb://127.0.0.1:27017 MONGO_DB=reviews_db \
+            python3 /home/ubuntu/URATE-fixed/ops/seeds/seed-ms3-reviews.py || true
+
+          echo "✅ MV-DB lista $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-db"
+
+  MV1:
+    Type: AWS::EC2::Instance
+    DependsOn: MVDB
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SGMV1]
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          # FIX: detener MySQL nativo
+          systemctl stop mysql 2>/dev/null || true
+          systemctl disable mysql 2>/dev/null || true
+
+          DB_HOST="${MVDB.PrivateIp}"
+          # La IP de MV1 misma (para JWKS)
+          MV1_IP=$(hostname -I | awk '{print $1}')
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv1
+
+          cd ops/mv1
+          cp .env.prod.example .env
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/JWT_SECRET=.*/JWT_SECRET=${JwtSecret}/" .env
+          sed -i "s/JWT_REFRESH_SECRET=.*/JWT_REFRESH_SECRET=${JwtRefreshSecret}/" .env
+          # FIX: JWKS URL apuntando a IP real de MV1
+          echo "MS1_JWKS_URL=http://${!MV1_IP}:3001/.well-known/jwks.json" >> .env
+
+          # Agregar MS1_JWKS_URL al docker-compose para ms-academic
+          sed -i "s|MS1_URL: http://ms-users:3001|MS1_URL: http://ms-users:3001\n      MS1_JWKS_URL: \${MS1_JWKS_URL}|" docker-compose.prod.yml
+
+          docker compose -f docker-compose.prod.yml --env-file .env up -d
+
+          echo "✅ MV1 lista — DB=${!DB_HOST} JWKS=http://${!MV1_IP}:3001 $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv1"
+
+  MV2:
+    Type: AWS::EC2::Instance
+    DependsOn: MV1
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SGMV2]
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          DB_HOST="${MVDB.PrivateIp}"
+          MV1_HOST="${MV1.PrivateIp}"
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv2
+
+          cd ops/mv2
+          cp .env.prod.example .env
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/MV1_HOST=.*/MV1_HOST=${!MV1_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/AWS_ACCESS_KEY_ID=.*/AWS_ACCESS_KEY_ID=${AwsAccessKeyId}/" .env
+          sed -i "s|AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=${AwsSecretKey}|" .env
+          sed -i "s/S3_BUCKET=.*/S3_BUCKET=${S3BucketName}/" .env
+          sed -i "s/ATHENA_DATABASE=.*/ATHENA_DATABASE=${AthenaDatabase}/" .env
+          echo "AWS_SESSION_TOKEN=${AwsSessionToken}" >> .env
+
+          docker compose -f docker-compose.prod.yml --env-file .env up -d
+
+          echo "✅ MV2 lista — DB=${!DB_HOST} MV1=${!MV1_HOST} $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv2"
+
+  MVIngesta:
+    Type: AWS::EC2::Instance
+    DependsOn: MV2
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SGIngesta]
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 10
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git python3-pip
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          DB_HOST="${MVDB.PrivateIp}"
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv-ingesta
+
+          cd ops/mv-ingesta
+          cp .env.prod.example .env
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/AWS_ACCESS_KEY_ID=.*/AWS_ACCESS_KEY_ID=${AwsAccessKeyId}/" .env
+          sed -i "s|AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=${AwsSecretKey}|" .env
+          sed -i "s/S3_BUCKET=.*/S3_BUCKET=${S3BucketName}/" .env
+          echo "AWS_SESSION_TOKEN=${AwsSessionToken}" >> .env
+
+          echo "✅ MV-Ingesta lista (correr ingesta manualmente) $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-ingesta"
+
+  # ── 4. APPLICATION LOAD BALANCER ─────────────────────────────
+
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-alb"
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref SubnetA
+        - !Ref SubnetB
+        - !Ref SubnetC
+      SecurityGroups: [!Ref SGALB]
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-alb"
+
+  # ── 5 Target Groups ──────────────────────────────────────────
+
+  TGUsers:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-users"
+      Protocol: HTTP
+      Port: 3001
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MV1
+          Port: 3001
+
+  TGAcademic:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-academic"
+      Protocol: HTTP
+      Port: 3002
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MV1
+          Port: 3002
+
+  TGReviews:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-reviews"
+      Protocol: HTTP
+      Port: 3003
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MV2
+          Port: 3003
+
+  TGContent:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-content"
+      Protocol: HTTP
+      Port: 3004
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MV2
+          Port: 3004
+
+  TGAnalytics:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-analytics"
+      Protocol: HTTP
+      Port: 3005
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MV2
+          Port: 3005
+
+  # ── 5 Listeners (uno por microservicio) ──────────────────────
+
+  ListenerUsers:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 3001
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGUsers
+
+  ListenerAcademic:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 3002
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGAcademic
+
+  ListenerReviews:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 3003
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGReviews
+
+  ListenerContent:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 3004
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGContent
+
+  ListenerAnalytics:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 3005
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGAnalytics
+
+  # ── 6. S3 + GLUE ─────────────────────────────────────────────
+
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-analytics"
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref AthenaDatabase
+        Description: "Catálogo UTECRate para Athena"
+
+# ================================================================
+# OUTPUTS
+# ================================================================
+Outputs:
+
+  IpPublicaMVDB:
+    Description: IP pública de MV-DB (SSH)
+    Value: !GetAtt MVDB.PublicIp
+
+  IpPrivadaMVDB:
+    Description: IP privada de MV-DB (DB_HOST para .env)
+    Value: !GetAtt MVDB.PrivateIp
+
+  IpPublicaMV1:
+    Description: IP pública de MV1 (SSH)
+    Value: !GetAtt MV1.PublicIp
+
+  IpPrivadaMV1:
+    Description: IP privada de MV1 (MV1_HOST para .env de MV2)
+    Value: !GetAtt MV1.PrivateIp
+
+  IpPublicaMV2:
+    Description: IP pública de MV2 (SSH)
+    Value: !GetAtt MV2.PublicIp
+
+  IpPublicaMVIngesta:
+    Description: IP pública de MV Ingesta (SSH)
+    Value: !GetAtt MVIngesta.PublicIp
+
+  ALBDns:
+    Description: DNS del Load Balancer
+    Value: !GetAtt ALB.DNSName
+
+  FrontendEnvVars:
+    Description: "Copiar estas variables en Amplify → Environment variables"
+    Value: !Sub |
+      VITE_MS1_URL=http://${ALB.DNSName}:3001
+      VITE_MS2_URL=http://${ALB.DNSName}:3002
+      VITE_MS3_URL=http://${ALB.DNSName}:3003
+      VITE_MS4_URL=http://${ALB.DNSName}:3004
+      VITE_MS5_URL=http://${ALB.DNSName}:3005
+
+  PostmanBaseUrl:
+    Description: "URL base para Postman — pegar en variable 'alb'"
+    Value: !Sub "http://${ALB.DNSName}"
+
+  S3BucketName:
+    Description: Bucket S3 para analytics
+    Value: !Ref S3Bucket

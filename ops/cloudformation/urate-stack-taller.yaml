@@ -1,0 +1,912 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  UTECRate — Infraestructura completa siguiendo el patrón del Taller 4 (CS2032)
+  
+  Arquitectura (igual al diagrama del taller pero con 5 microservicios):
+  
+  Internet → Load Balancer (lb-urate)
+               ├── TG-3001 → MV Prod 1 → contenedor ms-users:3001    → MV BD → postgres:5432
+               ├── TG-3002 → MV Prod 1 → contenedor ms-academic:3002 → MV BD → mysql:3306
+               ├── TG-3003 → MV Prod 2 → contenedor ms-reviews:3003  → MV BD → mongo:27017
+               ├── TG-3004 → MV Prod 2 → contenedor ms-content:3004
+               └── TG-3005 → MV Prod 2 → contenedor ms-analytics:3005 → S3/Athena
+  
+  FIXES aplicados (aprendidos en despliegue real):
+  - AMI como parámetro (Cloud9Ubuntu22 varía por sesión)
+  - systemctl stop mysql antes de Docker (puerto 3306 ocupado)
+  - MS1_JWKS_URL con IP real de MV1 (no localhost)
+  - Listeners por puerto directo (3001-3005), no path routing
+  - Sin NAT Gateway (Academy)
+  - LabInstanceProfile para acceso a S3
+
+# ================================================================
+# PARÁMETROS
+# ================================================================
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: urate
+    Description: Prefijo para nombrar todos los recursos
+
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >
+      AMI ID de Cloud9Ubuntu22.
+      Obtener: EC2 → Launch Instance → buscar "Cloud9Ubuntu22" → copiar AMI ID → cancelar
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Key Pair para SSH (EC2 → Key Pairs → Create key pair)
+
+  DockerHubUsername:
+    Type: String
+    Default: ssilvar2005
+    Description: Usuario de Docker Hub donde están las imágenes
+
+  JwtSecret:
+    Type: String
+    Default: utec_rate_secret_2025
+    NoEcho: true
+
+  JwtRefreshSecret:
+    Type: String
+    Default: utec_rate_refresh_2025
+    NoEcho: true
+
+  AwsAccessKeyId:
+    Type: String
+    NoEcho: true
+    Description: "Copiar de AWS Academy → AWS Details → Show"
+
+  AwsSecretKey:
+    Type: String
+    NoEcho: true
+    Description: "Copiar de AWS Academy → AWS Details → Show"
+
+  AwsSessionToken:
+    Type: String
+    NoEcho: true
+    Description: "Copiar de AWS Academy → AWS Details → Show"
+
+  S3BucketName:
+    Type: String
+    Default: utecrate-analytics-ssilvar
+    Description: Nombre único globalmente para el bucket S3
+
+  AthenaDatabase:
+    Type: String
+    Default: utecrate
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+
+# ================================================================
+# RESOURCES
+# ================================================================
+Resources:
+
+  # ────────────────────────────────────────────────────────────
+  # 1. RED — VPC, 3 subredes públicas, Internet Gateway
+  #    (igual al taller: MV Prod 1 en us-east-1a,
+  #                       MV Prod 2 en us-east-1b,
+  #                       MV BD    en us-east-1a)
+  # ────────────────────────────────────────────────────────────
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-vpc"
+
+  # Subred A — us-east-1a (MV BD + MV Prod 1)
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-a"
+
+  # Subred B — us-east-1b (MV Prod 2, requerida por ALB)
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-b"
+
+  # Subred C — us-east-1c (requerida por ALB para 3 AZs)
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-c"
+
+  IGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref IGW
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-rt"
+
+  RouteToInternet:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref IGW
+
+  AssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+
+  AssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  AssocC:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetC
+      RouteTableId: !Ref RouteTable
+
+  # ────────────────────────────────────────────────────────────
+  # 2. GRUPOS DE SEGURIDAD
+  #    Siguiendo el mismo patrón del taller:
+  #    - GS-BD:   solo la VPC puede acceder a los puertos de BD
+  #    - GS-Prod: los puertos de los contenedores desde el ALB
+  #    - GS-ALB:  puertos 3001-3005 públicos desde internet
+  #    - GS-Ingesta: solo SSH
+  # ────────────────────────────────────────────────────────────
+
+  # GS-ALB — Load Balancer (igual a "lb-prod" del taller)
+  GSAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-gs-alb"
+      GroupDescription: "Load Balancer lb-urate — puertos 3001-3005 publicos desde internet"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3005
+          CidrIp: 0.0.0.0/0
+          Description: "Microservicios accesibles publicamente (igual al puerto 8001 del taller)"
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-gs-alb"
+
+  # GS-Prod-1 — MV Prod 1 (ms-users:3001 y ms-academic:3002)
+  GSProd1:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-gs-prod-1"
+      GroupDescription: "MV Prod 1 — contenedores ms-users:3001 y ms-academic:3002"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        # Puerto 3001 (ms-users) — desde ALB y desde MV Prod 2 (validación JWT)
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          SourceSecurityGroupId: !Ref GSAlb
+          Description: "ms-users desde Load Balancer"
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          CidrIp: 10.0.0.0/16
+          Description: "ms-users desde VPC interna (MV Prod 2 valida JWT)"
+        # Puerto 3002 (ms-academic) — desde ALB y desde MV Prod 2
+        - IpProtocol: tcp
+          FromPort: 3002
+          ToPort: 3002
+          SourceSecurityGroupId: !Ref GSAlb
+          Description: "ms-academic desde Load Balancer"
+        - IpProtocol: tcp
+          FromPort: 3002
+          ToPort: 3002
+          CidrIp: 10.0.0.0/16
+          Description: "ms-academic desde VPC interna"
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-gs-prod-1"
+
+  # GS-Prod-2 — MV Prod 2 (ms-reviews:3003, ms-content:3004, ms-analytics:3005)
+  GSProd2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-gs-prod-2"
+      GroupDescription: "MV Prod 2 — contenedores ms-reviews:3003 ms-content:3004 ms-analytics:3005"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3003
+          ToPort: 3005
+          SourceSecurityGroupId: !Ref GSAlb
+          Description: "MS3-MS5 desde Load Balancer"
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-gs-prod-2"
+
+  # GS-BD — MV Bases de Datos
+  # Solo accesible desde la VPC interna, NO desde internet
+  # (igual al Paso 3 del Ejercicio 1 del taller)
+  GSBD:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-gs-bd"
+      GroupDescription: "MV BD — PostgreSQL:5432, MySQL:3306, MongoDB:27017 solo desde VPC"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        # PostgreSQL — desde GS-Prod-1 (ms-users)
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref GSProd1
+          Description: "PostgreSQL desde MV Prod 1"
+        # MySQL — desde GS-Prod-1 (ms-academic)
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref GSProd1
+          Description: "MySQL desde MV Prod 1"
+        # MongoDB — desde GS-Prod-2 (ms-reviews)
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId: !Ref GSProd2
+          Description: "MongoDB desde MV Prod 2"
+        # Todos los puertos BD desde GS-Ingesta (contenedores ETL)
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref GSIngesta
+          Description: "PostgreSQL desde MV Ingesta"
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref GSIngesta
+          Description: "MySQL desde MV Ingesta"
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId: !Ref GSIngesta
+          Description: "MongoDB desde MV Ingesta"
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-gs-bd"
+
+  # GS-Ingesta — MV Ingesta (ETL → S3)
+  GSIngesta:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-gs-ingesta"
+      GroupDescription: "MV Ingesta — solo SSH entrante, sale a BDs y S3"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-gs-ingesta"
+
+  # ────────────────────────────────────────────────────────────
+  # 3. MÁQUINAS VIRTUALES EC2
+  #    Patrón del taller:
+  #    - MV BD:     contenedor MongoDB (aquí PostgreSQL+MySQL+Mongo)
+  #    - MV Prod 1: contenedor api-fruits (aquí ms-users+ms-academic)
+  #    - MV Prod 2: contenedores ms-reviews+ms-content+ms-analytics
+  #    - MV Ingesta: contenedores ETL
+  #
+  #    UserData instala Docker, detiene servicios nativos,
+  #    clona el repo y levanta con docker-compose
+  # ────────────────────────────────────────────────────────────
+
+  # ── MV Bases de Datos ──────────────────────────────────────
+  MVBaseDatos:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds:
+        - !Ref GSBD
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          # 1. Instalar Docker (igual al taller)
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          # 2. FIX: Cloud9Ubuntu22 tiene MySQL nativo que ocupa el puerto 3306
+          systemctl stop mysql 2>/dev/null || true
+          systemctl disable mysql 2>/dev/null || true
+          systemctl stop mongod 2>/dev/null || true
+          systemctl disable mongod 2>/dev/null || true
+
+          # 3. Clonar solo las carpetas necesarias (sparse checkout)
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv-database ms-academic/mysql-init ops/seeds
+          chown -R ubuntu:ubuntu /home/ubuntu/URATE-fixed
+
+          # 4. Preparar y levantar los 3 contenedores de BD
+          cp -r ms-academic/mysql-init ops/mv-database/
+          cd ops/mv-database
+          docker compose -f docker-compose.prod.yml up -d
+
+          # 5. Esperar que MySQL esté listo y aplicar seeds
+          echo "Esperando MySQL..." && sleep 90
+
+          apt-get install -y mysql-client python3-pip
+
+          # Seed MySQL — data.sql ya se carga automático por docker-entrypoint
+          # Solo aplicamos fotos.sql
+          mysql -h 127.0.0.1 -P 3306 -uutec_user -putec_pass_2025 \
+            academic_db < /home/ubuntu/URATE-fixed/ops/seeds/fotos-ms2.sql \
+            2>/dev/null && echo "fotos.sql aplicado" || echo "fotos.sql pendiente"
+
+          # Seed MongoDB — calificaciones coherentes
+          pip3 install motor --break-system-packages -q
+          MONGO_URL=mongodb://127.0.0.1:27017 MONGO_DB=reviews_db \
+            python3 /home/ubuntu/URATE-fixed/ops/seeds/seed-ms3-reviews.py \
+            && echo "seed MongoDB ok" || echo "seed MongoDB pendiente"
+
+          echo "MV-BD LISTA $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-bd"
+
+  # ── MV Prod 1 — ms-users (3001) + ms-academic (3002) ───────
+  MVProd1:
+    Type: AWS::EC2::Instance
+    DependsOn: MVBaseDatos
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds:
+        - !Ref GSProd1
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          # FIX: detener MySQL nativo (ocupa puerto 3306)
+          systemctl stop mysql 2>/dev/null || true
+          systemctl disable mysql 2>/dev/null || true
+
+          # IPs necesarias
+          DB_HOST="${MVBaseDatos.PrivateIp}"
+          MV1_IP=$(hostname -I | awk '{print $1}')
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv1
+          chown -R ubuntu:ubuntu /home/ubuntu/URATE-fixed
+
+          cd ops/mv1
+          cp .env.prod.example .env
+
+          # Configurar variables de entorno
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/JWT_SECRET=.*/JWT_SECRET=${JwtSecret}/" .env
+          sed -i "s/JWT_REFRESH_SECRET=.*/JWT_REFRESH_SECRET=${JwtRefreshSecret}/" .env
+
+          # FIX: JWKS URL con la IP real de esta MV (no localhost)
+          # ms-academic valida tokens JWT consultando este endpoint de ms-users
+          echo "MS1_JWKS_URL=http://${!MV1_IP}:3001/.well-known/jwks.json" >> .env
+
+          # FIX: agregar MS1_JWKS_URL al docker-compose para que ms-academic lo reciba
+          sed -i "s|MS1_MOCK: \"false\"|MS1_MOCK: \"false\"\n      MS1_JWKS_URL: \${MS1_JWKS_URL}|" \
+            docker-compose.prod.yml
+
+          # Levantar los 2 contenedores (igual al Ejercicio 3 del taller)
+          docker compose -f docker-compose.prod.yml --env-file .env up -d
+
+          echo "MV-PROD-1 LISTA DB=${!DB_HOST} JWKS=${!MV1_IP} $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-prod-1"
+
+  # ── MV Prod 2 — ms-reviews (3003) + ms-content (3004) + ms-analytics (3005)
+  MVProd2:
+    Type: AWS::EC2::Instance
+    DependsOn: MVProd1
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetB
+      SecurityGroupIds:
+        - !Ref GSProd2
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+          set -e
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          DB_HOST="${MVBaseDatos.PrivateIp}"
+          MV1_HOST="${MVProd1.PrivateIp}"
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv2
+          chown -R ubuntu:ubuntu /home/ubuntu/URATE-fixed
+
+          cd ops/mv2
+          cp .env.prod.example .env
+
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/MV1_HOST=.*/MV1_HOST=${!MV1_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/AWS_ACCESS_KEY_ID=.*/AWS_ACCESS_KEY_ID=${AwsAccessKeyId}/" .env
+          sed -i "s|AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=${AwsSecretKey}|" .env
+          sed -i "s/S3_BUCKET=.*/S3_BUCKET=${S3BucketName}/" .env
+          sed -i "s/ATHENA_DATABASE=.*/ATHENA_DATABASE=${AthenaDatabase}/" .env
+          echo "AWS_SESSION_TOKEN=${AwsSessionToken}" >> .env
+
+          docker compose -f docker-compose.prod.yml --env-file .env up -d
+
+          echo "MV-PROD-2 LISTA DB=${!DB_HOST} MV1=${!MV1_HOST} $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-prod-2"
+
+  # ── MV Ingesta — contenedores ETL → S3 ─────────────────────
+  MVIngesta:
+    Type: AWS::EC2::Instance
+    DependsOn: MVProd2
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds:
+        - !Ref GSIngesta
+      IamInstanceProfile: LabInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 10
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /home/ubuntu/deploy.log 2>&1
+
+          apt-get update -y
+          apt-get install -y docker.io docker-compose-plugin git python3-pip
+          usermod -aG docker ubuntu
+          systemctl enable docker
+          systemctl start docker
+
+          DB_HOST="${MVBaseDatos.PrivateIp}"
+
+          cd /home/ubuntu
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/toro423chiflado/URATEC.git
+          cd URATE-fixed
+          git sparse-checkout set ops/mv-ingesta
+          chown -R ubuntu:ubuntu /home/ubuntu/URATE-fixed
+
+          cd ops/mv-ingesta
+          cp .env.prod.example .env
+          sed -i "s/DB_HOST=.*/DB_HOST=${!DB_HOST}/" .env
+          sed -i "s/DOCKERHUB_USERNAME=.*/DOCKERHUB_USERNAME=${DockerHubUsername}/" .env
+          sed -i "s/AWS_ACCESS_KEY_ID=.*/AWS_ACCESS_KEY_ID=${AwsAccessKeyId}/" .env
+          sed -i "s|AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=${AwsSecretKey}|" .env
+          sed -i "s/S3_BUCKET=.*/S3_BUCKET=${S3BucketName}/" .env
+          echo "AWS_SESSION_TOKEN=${AwsSessionToken}" >> .env
+
+          # MV Ingesta lista — correr ingesta manualmente cuando sea necesario:
+          # docker compose -f docker-compose.prod.yml --env-file .env up
+          echo "MV-INGESTA LISTA $(date)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-mv-ingesta"
+
+  # ────────────────────────────────────────────────────────────
+  # 4. BALANCEADOR DE CARGA (lb-urate)
+  #    Patrón del taller Ejercicio 4:
+  #    - 1 Target Group por microservicio (puerto específico)
+  #    - 1 Listener por Target Group
+  #    - Health check en /health
+  # ────────────────────────────────────────────────────────────
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-lb"
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref SubnetA
+        - !Ref SubnetB
+        - !Ref SubnetC
+      SecurityGroups:
+        - !Ref GSAlb
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-lb"
+
+  # ── Target Groups (uno por microservicio, igual al taller) ──
+
+  TGProd3001:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-3001"
+      Protocol: HTTP
+      Port: 3001
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MVProd1
+          Port: 3001
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-tg-ms-users"
+
+  TGProd3002:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-3002"
+      Protocol: HTTP
+      Port: 3002
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MVProd1
+          Port: 3002
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-tg-ms-academic"
+
+  TGProd3003:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-3003"
+      Protocol: HTTP
+      Port: 3003
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MVProd2
+          Port: 3003
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-tg-ms-reviews"
+
+  TGProd3004:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-3004"
+      Protocol: HTTP
+      Port: 3004
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MVProd2
+          Port: 3004
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-tg-ms-content"
+
+  TGProd3005:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg-3005"
+      Protocol: HTTP
+      Port: 3005
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref MVProd2
+          Port: 3005
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-tg-ms-analytics"
+
+  # ── Agentes de Escucha (Ejercicio 4 Paso 3 del taller) ──────
+  # Uno por microservicio, escucha en el puerto del contenedor
+
+  ListenerMS1:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 3001
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGProd3001
+
+  ListenerMS2:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 3002
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGProd3002
+
+  ListenerMS3:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 3003
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGProd3003
+
+  ListenerMS4:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 3004
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGProd3004
+
+  ListenerMS5:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 3005
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TGProd3005
+
+  # ────────────────────────────────────────────────────────────
+  # 5. S3 + GLUE (para Data Science / Athena)
+  # ────────────────────────────────────────────────────────────
+
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-s3"
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref AthenaDatabase
+        Description: "Catálogo de datos UTECRate para Athena"
+
+# ================================================================
+# OUTPUTS — valores útiles al terminar el deploy
+# ================================================================
+Outputs:
+
+  SSHMVBaseDatos:
+    Description: "SSH → MV Bases de Datos"
+    Value: !Sub "ssh -i ${KeyPairName}.pem ubuntu@${MVBaseDatos.PublicIp}"
+
+  SSHMVProd1:
+    Description: "SSH → MV Prod 1 (ms-users + ms-academic)"
+    Value: !Sub "ssh -i ${KeyPairName}.pem ubuntu@${MVProd1.PublicIp}"
+
+  SSHMVProd2:
+    Description: "SSH → MV Prod 2 (ms-reviews + ms-content + ms-analytics)"
+    Value: !Sub "ssh -i ${KeyPairName}.pem ubuntu@${MVProd2.PublicIp}"
+
+  SSHMVIngesta:
+    Description: "SSH → MV Ingesta"
+    Value: !Sub "ssh -i ${KeyPairName}.pem ubuntu@${MVIngesta.PublicIp}"
+
+  IPPrivadaMVBD:
+    Description: "IP privada de MV BD (DB_HOST)"
+    Value: !GetAtt MVBaseDatos.PrivateIp
+
+  IPPrivadaMVProd1:
+    Description: "IP privada de MV Prod 1 (MV1_HOST)"
+    Value: !GetAtt MVProd1.PrivateIp
+
+  LoadBalancerDNS:
+    Description: "DNS del Load Balancer lb-urate"
+    Value: !GetAtt LoadBalancer.DNSName
+
+  URLmsUsers:
+    Description: "URL ms-users (MS1)"
+    Value: !Sub "http://${LoadBalancer.DNSName}:3001"
+
+  URLmsAcademic:
+    Description: "URL ms-academic (MS2)"
+    Value: !Sub "http://${LoadBalancer.DNSName}:3002"
+
+  URLmsReviews:
+    Description: "URL ms-reviews (MS3)"
+    Value: !Sub "http://${LoadBalancer.DNSName}:3003"
+
+  URLmsContent:
+    Description: "URL ms-content (MS4)"
+    Value: !Sub "http://${LoadBalancer.DNSName}:3004"
+
+  URLmsAnalytics:
+    Description: "URL ms-analytics (MS5)"
+    Value: !Sub "http://${LoadBalancer.DNSName}:3005"
+
+  FrontendEnvVars:
+    Description: "Variables para AWS Amplify → Environment variables"
+    Value: !Sub |
+      VITE_MS1_URL=http://${LoadBalancer.DNSName}:3001
+      VITE_MS2_URL=http://${LoadBalancer.DNSName}:3002
+      VITE_MS3_URL=http://${LoadBalancer.DNSName}:3003
+      VITE_MS4_URL=http://${LoadBalancer.DNSName}:3004
+      VITE_MS5_URL=http://${LoadBalancer.DNSName}:3005
+
+  PostmanAlbUrl:
+    Description: "URL base para variable 'alb' en Postman"
+    Value: !Sub "http://${LoadBalancer.DNSName}"
